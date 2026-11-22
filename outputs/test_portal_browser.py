@@ -41,6 +41,19 @@ class PortalBrowserTests(unittest.TestCase):
         self.page=self.context.new_page()
         self.page.set_default_timeout(1500)
     def tearDown(self): self.context.close()
+    def test_account_tab_click_before_handler_ready(self):
+        html = FORM.replace('<input id="username">', '<input id="username" hidden>') + '''
+        <script>
+        let tab = document.querySelector('.tab-item');
+        tab.addEventListener('click', () => {
+            tab.addEventListener('click', () => document.querySelector('#username').hidden=false);
+        }, {once:true});
+        </script>'''
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(content_type='text/html', body=html))
+        self.assertTrue(app.prepare_form(self.page))
+        app.submit_form(self.page, 'test-account', 'test-only-password')
+        self.assertEqual(self.page.locator('#result').inner_text(), 'accepted')
     def test_uninitialized_decorative_menu_does_not_block_submission(self):
         self.assertTrue(app.prepare_form(self.page))
         app.submit_form(self.page,'test-account','test-only-password')

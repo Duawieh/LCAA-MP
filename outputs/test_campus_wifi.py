@@ -52,17 +52,17 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(app.recover_connection(lambda:False))
             login.assert_called_once(); connect.assert_not_called()
 
-    def test_failed_login_falls_back_without_second_submission(self):
+    def test_failed_login_preserves_wifi(self):
         self.connected.return_value=True
         with patch.object(app,'internet_ok',return_value=False), patch.object(app,'login_once',return_value=False) as login, patch.object(app,'ensure_campus_wifi',return_value=True) as connect:
             self.assertFalse(app.recover_connection(lambda:False))
-            login.assert_called_once(); connect.assert_called_once()
+            login.assert_called_once(); connect.assert_not_called()
 
 class WifiRaceTests(unittest.TestCase):
     def test_online_after_scan_does_not_reconnect(self):
         with patch.object(wifi,'Wlan') as factory, patch.object(wifi,'pause',return_value=True):
             client=factory.return_value
-            client.interfaces.return_value=[object()]
+            client.interfaces.return_value=[wifi.Interface(state=wifi.WLAN_DISCONNECTED)]
             client.current.return_value=b'iLZU'
             client.networks.return_value=[wifi.Candidate(b'LZU','LZU',90)]
             self.assertTrue(wifi.ensure_campus_wifi(lambda:False,online=lambda:True))
@@ -72,13 +72,16 @@ class WifiRaceTests(unittest.TestCase):
     def test_user_changes_network_during_scan(self):
         with patch.object(wifi,'Wlan') as factory, patch.object(wifi,'pause',return_value=True):
             client=factory.return_value
-            client.interfaces.return_value=[object()]
-            client.current.side_effect=[b'iLZU',b'home']
+            client.interfaces.side_effect=[[wifi.Interface(state=wifi.WLAN_DISCONNECTED)], [wifi.Interface(state=1)]]
             client.networks.return_value=[wifi.Candidate(b'LZU','LZU',90)]
             self.assertTrue(wifi.ensure_campus_wifi(lambda:False,online=lambda:False))
             client.connect.assert_not_called()
 
 class LoginPrivacyTests(unittest.TestCase):
+    def test_form_timeout_keeps_campus_connection(self):
+        with patch.object(app,'internet_ok',return_value=False), patch.object(app,'campus_wifi_connected',return_value=True), patch.object(app,'run_bounded',return_value=app.FORM_UNAVAILABLE_EXIT), patch.object(app,'ensure_campus_wifi') as connect:
+            self.assertFalse(app.recover_connection(lambda:False))
+            connect.assert_not_called()
     def test_sensitive_exception_message_not_logged(self):
         with patch.object(app,'_login_once',side_effect=RuntimeError('sensitive-sentinel')):
             with self.assertLogs('campus',level='WARNING') as logs:

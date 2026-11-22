@@ -19,7 +19,7 @@ import win32cred
 import win32event
 import win32security
 from campus_process import run_bounded
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
 from campus_wifi import ensure_campus_wifi, campus_wifi_connected
 
 ROOT = Path(__file__).resolve().parent
@@ -95,24 +95,43 @@ def configure_logging(name='monitor'):
     log.setLevel(logging.INFO)
     log.addHandler(handler)
 
+class FormUnavailable(Exception):
+    """The portal responded but the account form did not become usable."""
+
+FORM_UNAVAILABLE_EXIT = 3
+
 def prepare_form(page):
     # Selectors confirmed from the live SRun portal, 2026-11-12.
     log.info('FORM_STAGE navigate')
     page.goto(PORTAL, wait_until='domcontentloaded', timeout=20000)
     log.info('FORM_STAGE wait_account_tab')
-    page.locator('.tab-item[data="account"]').wait_for(state='visible', timeout=12000)
-    page.locator('.tab-item[data="account"]').click()
-    log.info('FORM_STAGE select_domain')
-    page.locator('#username').wait_for(state='visible', timeout=10000)
+    tab = page.locator('.tab-item[data="account"]')
+    tab.wait_for(state='visible', timeout=12000)
+    username = page.locator('#username')
+    # Visibility of the tab precedes installation of its click handler on some
+    # loads. Check the outcome of the click and retry only the tab activation.
+    for attempt in range(3):
+        log.info('FORM_STAGE open_account attempt=%d', attempt + 1)
+        tab.click(timeout=3000)
+        try:
+            username.wait_for(state='visible', timeout=2500)
+            break
+        except BrowserTimeout:
+            if attempt == 2:
+                raise
+    log.info('FORM_STAGE select_elearning')
     # The actual login handler reads this select. Its decorative menu is only
     # initialized on window.load and can miss clicks before slow assets finish.
     page.locator('select.domain').select_option(value='@study', force=True, timeout=10000)
     if page.locator('select.domain').input_value() != '@study':
         raise RuntimeError('domain_mismatch')
+    log.info('FORM_STAGE check_captcha')
     if page.locator('#captcha').is_visible():
         return False
-    if page.locator('#remember').is_checked():
+    log.info('FORM_STAGE remember')
+    if page.locator('#remember').count() and page.locator('#remember').is_checked():
         page.locator('label[for="remember"]').click()
+    log.info('FORM_STAGE agreement')
     if page.locator('label[for="protocol"]').is_visible() and not page.locator('#protocol').is_checked():
         page.locator('label[for="protocol"]').click()
     log.info('FORM_STAGE ready')
@@ -129,12 +148,16 @@ def login_once(stopped):
     result = run_bounded([sys.executable, Path(__file__).resolve(), '_login'], 75, stopped, ROOT)
     if result is None:
         log.warning('LOGIN_CANCELLED' if stopped() else 'LOGIN_DEADLINE_EXCEEDED')
+    if result == FORM_UNAVAILABLE_EXIT:
+        raise FormUnavailable
     return result == 0
 
 
 def _login_in_process(stopped):
     try:
         return _login_once(stopped)
+    except FormUnavailable:
+        raise
     except Exception as exc:
         # Only a fixed category, never the exception message, URL or fill value.
         from playwright.sync_api import TimeoutError as BrowserTimeout
@@ -158,7 +181,17 @@ def _login_once(stopped):
         page = context.new_page()
         page.set_default_timeout(10000)
         log.info('LOGIN_STAGE portal_form')
-        if not prepare_form(page):
+        for attempt in range(2):
+            try:
+                ready = prepare_form(page)
+                break
+            except BrowserTimeout:
+                if not page.locator('.tab-item[data="account"]').count():
+                    raise
+                if attempt:
+                    raise FormUnavailable from None
+                log.info('FORM_RETRY reopening_portal')
+        if not ready:
             log.warning('CAPTCHA_REQUIRED: manual portal login required')
             return False
         if stopped():
@@ -203,21 +236,16 @@ def recover_connection(stopped):
         return True
     if campus_wifi_connected():
         log.info('RECOVERY_PORTAL_FIRST: campus Wi-Fi already connected')
-        if login_once(stopped):
-            return True
-        if stopped():
-            return False
-        # One authentication submission per recovery attempt. Reconnect as fallback,
-        # then let the normal backoff schedule another authentication if necessary.
-        log.info('RECOVERY_WIFI_FALLBACK')
+    else:
         if not ensure_campus_wifi(stopped, online=internet_ok) or stopped():
             return False
-        return internet_ok()
-    if not ensure_campus_wifi(stopped, online=internet_ok) or stopped():
+        if internet_ok():
+            return True
+    try:
+        return login_once(stopped)
+    except FormUnavailable:
+        log.warning('FORM_UNAVAILABLE: retry on current campus Wi-Fi')
         return False
-    if internet_ok():
-        return True
-    return login_once(stopped)
 
 def monitor():
     configure_logging()
@@ -233,7 +261,7 @@ def monitor():
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending = None
     previous = None
-    log.info('MONITOR_STARTED version=2 interval=15s bounded_workers=enabled')
+    log.info('MONITOR_STARTED version=3 interval=15s wifi_connect=disconnected_only')
     try:
         while not stopped():
             tick = time.monotonic()
@@ -354,11 +382,15 @@ def main():
     elif command == '_check': os._exit(0 if _probe_round() else 2)
     elif command == '_login':
         configure_logging('authentication')
-        result = _login_in_process(lambda: False)
+        try:
+            code = 0 if _login_in_process(lambda: False) else 2
+        except FormUnavailable:
+            log.warning('FORM_UNAVAILABLE')
+            code = FORM_UNAVAILABLE_EXIT
         for handler in log.handlers:
             handler.flush()
         # The parent Job Object owns Edge/driver cleanup; Playwright.close may hang.
-        os._exit(0 if result else 2)
+        os._exit(code)
     elif command == 'run': monitor()
     elif command == 'start': start(); print('Background start requested.')
     elif command == 'stop': stop(); print('Stopped.')

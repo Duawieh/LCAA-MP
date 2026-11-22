@@ -7,6 +7,7 @@ import time
 
 log = logging.getLogger('campus')
 CAMPUS = {b'iLZU', b'LZU'}
+WLAN_DISCONNECTED = 4
 
 class GUID(c.Structure):
     _fields_ = [('data1', w.DWORD), ('data2', w.WORD), ('data3', w.WORD), ('data4', c.c_ubyte * 8)]
@@ -145,8 +146,7 @@ def ensure_campus_wifi(stopped, online=None):
         wlan = Wlan()
         choices = []
         for interface in wlan.interfaces():
-            current = wlan.current(interface)
-            if current is not None and current not in CAMPUS:
+            if interface.state != WLAN_DISCONNECTED:
                 continue
             try:
                 wlan.scan(interface)
@@ -154,23 +154,25 @@ def ensure_campus_wifi(stopped, online=None):
                     return False
             except OSError:
                 log.warning('WIFI_SCAN_UNAVAILABLE: using Windows cached scan')
-            candidate = choose(wlan.networks(interface), current)
+            candidate = choose(wlan.networks(interface), None)
             if candidate:
-                choices.append((candidate, interface, current))
+                choices.append((candidate, interface))
         if not choices:
             log.info('WIFI_NO_CAMPUS_CANDIDATE: continue portal check on existing connection')
             return True
-        candidate, interface, current = max(choices, key=lambda x: (x[0].signal, x[0].ssid == x[2]))
+        candidate, interface = max(choices, key=lambda x: x[0].signal)
         if stopped():
             return False
         # Scanning can take time; do not disrupt a connection restored meanwhile.
         if online is not None and online():
             log.info('WIFI_CONNECT_SKIPPED: internet already restored')
             return True
-        if wlan.current(interface) not in (None, *CAMPUS):
-            log.info('WIFI_CONNECT_SKIPPED: interface changed to another network')
+        if not any(bytes(i.guid) == bytes(interface.guid) and i.state == WLAN_DISCONNECTED
+                   for i in wlan.interfaces()):
+            log.info('WIFI_CONNECT_SKIPPED: adapter no longer disconnected')
             return True
-        # Also request connection to the current SSID: handles a stale association.
+        if stopped():
+            return False
         log.info('WIFI_CONNECT ssid=%s signal=%s%%', candidate.ssid.decode('ascii'), candidate.signal)
         wlan.connect(interface, candidate)
         if not pause(3, stopped):
